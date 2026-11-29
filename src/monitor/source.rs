@@ -610,6 +610,11 @@ fn new_decoder(
 
     rt_handle.clone().spawn(async move {
         use DecoderError::*;
+        // A subscriber can join the live feed mid-GOP. Inter-frames need a
+        // reference picture that this decoder never saw, so they are rejected
+        // as invalid data. Skip them until the first keyframe arrives.
+        let mut synced = false;
+
         loop {
             use broadcast::error::RecvError;
             let frame = match feed.recv().await {
@@ -623,6 +628,13 @@ fn new_decoder(
                     return;
                 }
             };
+
+            if !synced {
+                if !frame.random_access_present {
+                    continue;
+                }
+                synced = true;
+            }
 
             // State juggling to avoid lifetime issue.
             let avcc = frame.avcc.clone();
