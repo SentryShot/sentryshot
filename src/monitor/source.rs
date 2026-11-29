@@ -99,16 +99,21 @@ impl Source for MonitorSource {
         let muxer = self.muxer().await?;
         let extradata = muxer.params().extra_data.clone();
 
+        // avcC byte 4 holds lengthSizeMinusOne in its low two bits.
+        let nal_len_size = usize::from(extradata.get(4).copied().unwrap_or(3) & 0x03) + 1;
+
         let h264_decoder = match H264DecoderBuilder::new().avcc(PaddedBytes::new(extradata)) {
             Ok(v) => v,
             Err(e) => return Some(Err(SubscribeDecodedError::NewH264Decoder(e))),
         };
+
         Some(Ok(new_decoder(
             rt_handle,
             logger,
             feed,
             h264_decoder,
             limiter,
+            nal_len_size,
         )))
     }
 }
@@ -599,17 +604,44 @@ fn format_streams(streams: &[Stream]) -> String {
         .concat()
 }
 
+/// Reports whether an AVCC packet contains a coded slice (NAL types 1 or 5).
+/// Malformed packets return true so the decoder can report them.
+fn contains_slice(data: &[u8], nal_len_size: usize) -> bool {
+    let mut pos = 0;
+    while pos + nal_len_size <= data.len() {
+        let mut len = 0_usize;
+        for b in &data[pos..pos + nal_len_size] {
+            len = (len << 8) | usize::from(*b);
+        }
+        pos += nal_len_size;
+        if len == 0 || pos + len > data.len() {
+            return true;
+        }
+        if matches!(data[pos] & 0x1f, 1 | 5) {
+            return true;
+        }
+        pos += len;
+    }
+    false
+}
+
 fn new_decoder(
     rt_handle: Handle,
     logger: ArcMsgLogger,
     mut feed: Feed,
     mut h264_decoder: H264Decoder<Ready>,
     mut frame_rate_limiter: Option<FrameRateLimiter>,
+    nal_len_size: usize,
 ) -> FeedDecoded {
     let (frame_tx, frame_rx) = mpsc::channel(1);
 
     rt_handle.clone().spawn(async move {
         use DecoderError::*;
+        // A subscriber can join the live feed mid-GOP. Inter-frames need a
+        // reference picture that this decoder never saw, so they are rejected
+        // as invalid data. Skip them until the first keyframe arrives.
+        let mut synced = false;
+
         loop {
             use broadcast::error::RecvError;
             let frame = match feed.recv().await {
@@ -623,6 +655,20 @@ fn new_decoder(
                     return;
                 }
             };
+
+            if !synced {
+                if !frame.random_access_present {
+                    continue;
+                }
+                synced = true;
+            }
+
+            // Some cameras send SPS/PPS/SEI as a separate frame before each
+            // keyframe. It has no picture data, and the decoder already has the
+            // parameter sets from extradata, so skip it instead of feeding it in.
+            if !contains_slice(&frame.avcc, nal_len_size) {
+                continue;
+            }
 
             // State juggling to avoid lifetime issue.
             let avcc = frame.avcc.clone();
