@@ -113,7 +113,7 @@ impl Source for MonitorSource {
             feed,
             h264_decoder,
             limiter,
-            nal_len_size
+            nal_len_size,
         )))
     }
 }
@@ -609,7 +609,7 @@ fn format_streams(streams: &[Stream]) -> String {
 fn contains_slice(data: &[u8], nal_len_size: usize) -> bool {
     let mut pos = 0;
     while pos + nal_len_size <= data.len() {
-        let mut len = 0usize;
+        let mut len = 0_usize;
         for b in &data[pos..pos + nal_len_size] {
             len = (len << 8) | usize::from(*b);
         }
@@ -631,7 +631,7 @@ fn new_decoder(
     mut feed: Feed,
     mut h264_decoder: H264Decoder<Ready>,
     mut frame_rate_limiter: Option<FrameRateLimiter>,
-    nal_len_size: usize
+    nal_len_size: usize,
 ) -> FeedDecoded {
     let (frame_tx, frame_rx) = mpsc::channel(1);
 
@@ -672,7 +672,7 @@ fn new_decoder(
 
             // State juggling to avoid lifetime issue.
             let avcc = frame.avcc.clone();
-            
+
             let result: Result<(), SendPacketError>;
             (h264_decoder, result) = rt_handle
                 .spawn_blocking(move || {
